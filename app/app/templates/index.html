@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Global OSINT Scanner</title><link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar"><div class="brand"><span class="brand-icon">⌕</span><div><strong>GLOBAL OSINT</strong><small>PUBLIC-FOOTPRINT SCANNER</small></div></div><span class="status"><i></i> LOCAL INSTANCE</span></header>
+<main class="wrap">
+<section class="hero"><p class="eyebrow">AUTHORIZED RESEARCH WORKSPACE · V2</p><h1>Identifier intelligence,<br><em>grounded in public data.</em></h1><p class="sub">Phone and email validation, public search references, scam-reputation research starting points, and domain configuration checks.</p></section>
+<section class="panel">
+<div class="panel-heading"><div><span class="step">01 / INPUT</span><h2>New investigation</h2></div><span class="pill">GLOBAL COVERAGE</span></div>
+{% if error %}<div class="alert">{{ error }}</div>{% endif %}
+<form action="/scan" method="post">
+<label for="target_type">Scan mode</label><select id="target_type" name="target_type" onchange="toggleFields()"><option value="both">Phone + Email</option><option value="phone">Phone only</option><option value="email">Email only</option></select>
+<div class="fields">
+<div id="phone-field"><label for="phone">Phone number</label><input id="phone" name="phone" placeholder="+1 202 555 0123" value="{{ phone_input }}" autocomplete="off"><label for="region">Default region (when number has no +country code)</label><input id="region" name="region" maxlength="2" value="ZZ" placeholder="US, GB, ID…"><p class="hint">Use E.164 format with a leading + for reliable global parsing.</p></div>
+<div id="email-field"><label for="email">Email address</label><input id="email" name="email" type="email" placeholder="analyst@example.com" value="{{ email_input }}" autocomplete="off"><p class="hint">Only public DNS and RDAP metadata for the domain is queried.</p></div>
+</div><button type="submit">Run public-data scan <span>↗</span></button>
+</form><p class="disclaimer">Use only for yourself, your organization, or investigations where you have a lawful basis. Search links are leads, not verified findings.</p>
+</section>
+
+{% if report %}
+<section class="results"><div class="results-head"><div><span class="step">02 / RESULTS</span><h2>Investigation snapshot</h2></div><span class="timestamp">{{ report.generated_at }}</span></div>
+{% if report.phone %}
+<article class="result-card"><div class="card-title"><div class="icon phone-icon">☎</div><div><span class="eyebrow">PHONE INTELLIGENCE</span><h3>{{ report.phone.input }}</h3></div></div>
+{% if report.phone.error %}<div class="alert">{{ report.phone.error }}</div>{% else %}
+<div class="metrics"><div><small>Valid number</small><strong>{{ "Yes" if report.phone.valid else "No / unknown" }}</strong></div><div><small>Country / region</small><strong>{{ report.phone.country or "Unknown" }}</strong></div><div><small>Number type</small><strong>{{ report.phone.number_type or "Unknown" }}</strong></div><div><small>Carrier metadata</small><strong>{{ report.phone.carrier or "Unavailable" }}</strong></div></div>
+<div class="data-list"><div><span>E.164</span><b>{{ report.phone.e164 or "—" }}</b></div><div><span>International</span><b>{{ report.phone.international or "—" }}</b></div><div><span>Calling code</span><b>{{ report.phone.country_code or "—" }}</b></div><div><span>Possible number</span><b>{{ "Yes" if report.phone.possible else "No" }}</b></div><div><span>Time zones</span><b>{{ report.phone.time_zones|join(", ") or "—" }}</b></div></div>
+<h4>Public footprint, scam and business research</h4><p class="hint">These links open public search engines. Review each result manually; the scanner does not claim a match just because a search result appears.</p>
+<div class="search-grid">{% for item in report.phone.public_searches %}<a target="_blank" rel="noopener noreferrer" href="{{ item.url }}"><small>{{ item.category }}</small><strong>{{ item.label }} ↗</strong></a>{% endfor %}</div>
+{% endif %}<ul class="notes">{% for note in report.phone.notes %}<li>{{ note }}</li>{% endfor %}</ul></article>
+{% endif %}
+{% if report.email %}
+<article class="result-card"><div class="card-title"><div class="icon email-icon">✉</div><div><span class="eyebrow">EMAIL / DOMAIN INTELLIGENCE</span><h3>{{ report.email.input }}</h3></div></div>
+{% if report.email.error %}<div class="alert">{{ report.email.error }}</div>{% else %}
+<div class="metrics"><div><small>Syntax</small><strong>{{ "Valid format" if report.email.syntax_valid else "Invalid" }}</strong></div><div><small>Domain</small><strong>{{ report.email.domain }}</strong></div><div><small>MX configured</small><strong>{{ "Yes" if report.email.mail_domain_configured else "Not found" }}</strong></div><div><small>SPF record</small><strong>{{ "Present" if report.email.spf else "Not found" }}</strong></div></div>
+<div class="data-list"><div><span>MX records</span><b>{{ report.email.mx|join("; ") or "None found" }}</b></div><div><span>A records</span><b>{{ report.email.a|join(", ") or "None found" }}</b></div><div><span>AAAA records</span><b>{{ report.email.aaaa|join(", ") or "None found" }}</b></div><div><span>SPF</span><b>{{ report.email.spf|join("; ") or "None found" }}</b></div><div><span>DMARC</span><b>{{ report.email.dmarc|join("; ") or "None found" }}</b></div><div><span>RDAP status</span><b>{{ report.email.rdap.status if report.email.rdap else "Unavailable" }}</b></div><div><span>Domain events</span><b>{% for event in report.email.rdap.events or [] %}{{ event.action }}: {{ event.date }}{% if not loop.last %}; {% endif %}{% else %}Not supplied{% endfor %}</b></div><div><span>Name servers</span><b>{{ report.email.rdap.nameservers|join(", ") if report.email.rdap else "Not supplied" }}</b></div></div>
+<h4>Public web references</h4><div class="links">{% for item in report.email.public_searches %}<a target="_blank" rel="noopener noreferrer" href="{{ item.url }}">{{ item.label }} ↗</a>{% endfor %}</div>
+{% endif %}<ul class="notes">{% for note in report.email.notes %}<li>{{ note }}</li>{% endfor %}</ul></article>
+{% endif %}
+<div class="export-row"><button type="button" class="secondary" onclick="window.print()">Print / Save as PDF</button><button type="button" class="secondary" onclick="copySummary()">Copy summary</button></div>
+<textarea id="summary" class="hidden" aria-hidden="true">{% if report.phone %}PHONE: {{ report.phone.input }} | valid={{ report.phone.valid }} | region={{ report.phone.country }} | type={{ report.phone.number_type }} | carrier metadata={{ report.phone.carrier }}{% endif %}{% if report.email %}\nEMAIL: {{ report.email.input }} | syntax_valid={{ report.email.syntax_valid }} | domain={{ report.email.domain }} | MX={{ report.email.mx|join('; ') }} | SPF={{ report.email.spf|join('; ') }} | DMARC={{ report.email.dmarc|join('; ') }}{% endif %}\nGenerated: {{ report.generated_at }}\nCaution: metadata and public search hits are not identity verification.</textarea>
+</section>{% endif %}
+<footer><span>GLOBAL OSINT SCANNER · v2.0.0</span><span>Public sources only · No account access · No SMTP probing</span></footer>
+</main>
+<script>
+function toggleFields(){const m=document.getElementById('target_type').value;document.getElementById('phone-field').style.display=m==='email'?'none':'block';document.getElementById('email-field').style.display=m==='phone'?'none':'block'}
+function copySummary(){navigator.clipboard.writeText(document.getElementById('summary').value).then(()=>alert('Summary copied.'))}
+toggleFields();
+</script></body></html>

@@ -1,8 +1,6 @@
 from __future__ import annotations
 
-import os
 import re
-import socket
 from datetime import datetime, timezone
 from typing import Any
 from urllib.parse import quote_plus
@@ -16,11 +14,13 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from phonenumbers import PhoneNumberFormat, PhoneNumberType
 
+from app.phone_osint import build_phone_osint
+
 APP_NAME = "Global OSINT Scanner"
 REQUEST_TIMEOUT = 8
-USER_AGENT = "GlobalOSINTScanner/1.0 (authorized public-information research)"
+USER_AGENT = "GlobalOSINTScanner/2.0 (authorized public-information research)"
 
-app = FastAPI(title=APP_NAME, version="1.0.0")
+app = FastAPI(title=APP_NAME, version="2.0.0")
 app.mount("/static", StaticFiles(directory="app/static"), name="static")
 templates = Jinja2Templates(directory="app/templates")
 
@@ -70,11 +70,8 @@ def scan_phone(raw: str, default_region: str = "ZZ") -> dict[str, Any]:
         from phonenumbers import carrier, timezone as phone_timezone
         result["carrier"] = carrier.name_for_number(parsed, "en") or "Not available"
         result["time_zones"] = list(phone_timezone.time_zones_for_number(parsed))
-        q = result["e164"] or raw
-        result["public_searches"] = [
-            {"label": "Search exact number", "url": "https://www.google.com/search?q=" + quote_plus('"' + q + '"')},
-            {"label": "Search number without spaces", "url": "https://www.google.com/search?q=" + quote_plus(q.replace(" ", ""))},
-        ]
+        # Search links only: the analyst opens results and records evidence manually.
+        result["public_searches"] = build_phone_osint(result["e164"] or raw)
     except phonenumbers.NumberParseException as exc:
         result["error"] = f"Could not parse number: {exc}"
     return result
@@ -107,20 +104,15 @@ def lookup_rdap(domain: str) -> dict[str, Any]:
             return {"status": "No RDAP record found"}
         response.raise_for_status()
         data = response.json()
-        events = data.get("events", [])
-        selected_events = []
-        for event in events:
-            action = event.get("eventAction")
-            date = event.get("eventDate")
+        events = []
+        for event in data.get("events", []):
+            action, date = event.get("eventAction"), event.get("eventDate")
             if action and date:
-                selected_events.append({"action": action, "date": date})
+                events.append({"action": action, "date": date})
         return {
             "status": "Retrieved",
-            "registrar": next((e.get("vcardArray", [None, []])[1][0][3] for e in data.get("entities", [])
-                               if e.get("roles") and "registrar" in e.get("roles")
-                               and e.get("vcardArray") and len(e["vcardArray"]) > 1
-                               and e["vcardArray"][1]), None),
-            "events": selected_events[:8],
+            "registrar": None,
+            "events": events[:8],
             "nameservers": [n.get("ldhName") for n in data.get("nameservers", []) if n.get("ldhName")],
             "handle": data.get("handle"),
         }
@@ -142,7 +134,6 @@ def scan_email(raw: str) -> dict[str, Any]:
             "No breach database is queried unless you separately configure an authorized provider integration."
         ]
     }
-    # Deliberately conservative syntax check; DNS is checked separately.
     if len(email) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", email):
         result["error"] = "Email syntax does not match the scanner's accepted format."
         return result
@@ -162,8 +153,9 @@ def scan_email(raw: str) -> dict[str, Any]:
     result["dmarc"] = dns_records("_dmarc." + domain, "TXT")
     result["rdap"] = lookup_rdap(domain)
     result["public_searches"] = [
-        {"label": "Search exact email", "url": "https://www.google.com/search?q=" + quote_plus('"' + email + '"')},
-        {"label": "Search domain", "url": "https://www.google.com/search?q=" + quote_plus(domain)},
+        {"label": "Search exact email", "url": "https://www.google.com/search?q=" + quote_plus('"' + email + '"'), "category": "Exact public mention"},
+        {"label": "Search domain", "url": "https://www.google.com/search?q=" + quote_plus(domain), "category": "Domain footprint"},
+        {"label": "Bing exact email", "url": "https://www.bing.com/search?q=" + quote_plus('"' + email + '"'), "category": "Independent search engine"},
     ]
     result["mail_domain_configured"] = bool(result["mx"])
     return result
@@ -174,13 +166,8 @@ async def home(request: Request):
     return templates.TemplateResponse(
         request=request,
         name="index.html",
-        context={
-            "request": request,
-            "report": None,
-            "error": None,
-            "phone_input": "",
-            "email_input": ""
-        }
+        context={"request": request, "report": None, "error": None,
+                 "phone_input": "", "email_input": ""}
     )
 
 
@@ -190,9 +177,7 @@ async def scan(request: Request, target_type: str = Form(...),
                region: str = Form("ZZ")):
     report = {
         "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "target_type": target_type,
-        "phone": None,
-        "email": None,
+        "target_type": target_type, "phone": None, "email": None,
     }
     error = None
     if target_type in ("phone", "both"):
@@ -210,15 +195,11 @@ async def scan(request: Request, target_type: str = Form(...),
     return templates.TemplateResponse(
         request=request,
         name="index.html",
-        context={
-            "request": request,
-            "report": report,
-            "error": error,
-            "phone_input": phone,
-            "email_input": email
-        }
+        context={"request": request, "report": report, "error": error,
+                 "phone_input": phone, "email_input": email}
     )
+
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "app": APP_NAME, "version": "1.0.0"}
+    return {"status": "ok", "app": APP_NAME, "version": "2.0.0"}
