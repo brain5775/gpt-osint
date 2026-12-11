@@ -1,119 +1,35 @@
-# Global OSINT Scanner
+# Global OSINT Scanner V3
 
-A small, local-first web application for **lawful public-information research** on phone numbers and email addresses.
+Local-first FastAPI investigation workspace for lawful, authorized public-information research.
 
-## What it does
+## Features
+- Investigator registration/login; password hashes use PBKDF2-SHA256.
+- Case management with purpose/reference and Open, In progress, Closed status.
+- Phone scans: international validation, region, type, carrier metadata, time zones and public search links for general mentions, scam/spam reports, caller reputation, business listings and indexed public social pages.
+- Email scans: syntax, DNS MX/A/AAAA/TXT, SPF and DMARC plus public search links.
+- Evidence register: URL, analyst notes, source type and analyst-entered confidence.
+- PDF report export.
+- SQLite by default; PostgreSQL supported via DATABASE_URL.
 
-### Phone
-- Parses international phone numbers using Google's libphonenumber metadata (`phonenumbers`).
-- Reports possible/valid status, E.164 and national formatting, region, number type, carrier metadata when available, and time-zone metadata.
-- Creates links to public web search results for manual review.
-
-### Email and domain
-- Performs conservative email syntax validation.
-- Queries public DNS for MX, A, AAAA, TXT, SPF and DMARC records.
-- Queries the public RDAP service for domain registration metadata.
-- Creates public web search links for manual review.
-
-## What it intentionally does not do
-
-- No SMTP recipient verification, mailbox probing, password reset tests, login attempts, credential stuffing, or account enumeration.
-- No scraping of private profiles or bypassing access controls.
-- No automatic person identification, location tracking, social graph construction, or claims that a phone/email belongs to a particular person.
-- No breach database query by default. Add only an authorized provider integration and follow that provider's terms, API limits and applicable law.
-- No automated risk verdict. Results are technical indicators and must be independently verified.
-
-## Requirements
-
-- Windows 10/11
-- Python 3.10+ (Python 3.12 recommended)
-- Internet connection for DNS, RDAP and search links
+Search links are generated for manual review; this app does not crawl search engines or social media. Search hits are unverified leads, not proof of identity, ownership or wrongdoing. No SMTP mailbox probing, account login attempts, password resets, credential stuffing, private-profile scraping, location tracking or access-control bypass. No breach database is queried by default.
 
 ## Windows installation
+1. Extract ZIP. Open CMD in the folder that directly contains `requirements.txt` and `app`.
+2. Check Python: `py -0p`. Python 3.12 is recommended.
+3. Create environment: `py -3.12 -m venv .venv`
+4. Activate: `.venv\\Scripts\\activate`
+5. Install: `python -m pip install --upgrade pip` then `python -m pip install -r requirements.txt`
+6. Run: `python -m uvicorn app.main:app --host 127.0.0.1 --port 9700`
+7. Open http://127.0.0.1:9700 and create your investigator account (password minimum 12 characters).
 
-1. Extract the ZIP to a folder, e.g. `C:\Tools\global-osint-scanner`.
-2. Install Python from https://www.python.org/downloads/windows/ and enable **Add python.exe to PATH**.
-3. Open Command Prompt in the project folder.
-4. Run:
+Alternatively run `run_windows.bat` from the project root. Health check: http://127.0.0.1:9700/health. API docs: http://127.0.0.1:9700/docs.
 
-   ```bat
-   py -3 -m venv .venv
-   .venv\Scripts\activate
-   python -m pip install --upgrade pip
-   pip install -r requirements.txt
-   ```
+## PostgreSQL (optional)
+Create a PostgreSQL database and set before launch:
+`set DATABASE_URL=postgresql+psycopg://osint_user:password@localhost:5432/osint_v3`
+The starter uses SQLAlchemy `create_all`, not Alembic migrations.
 
-5. Start the application:
+## Security limitations
+Keep bound to 127.0.0.1. Before remote/multi-user production deployment add HTTPS, CSRF protection, rate limiting, secure cookie settings, audit logging, backups, retention controls, MFA and proper deployment hardening. Set a unique SESSION_SECRET in your environment; fallback is local-development only. Cases are visible only to their owner. No password reset or email verification is included.
 
-   ```bat
-   python -m uvicorn app.main:app --host 127.0.0.1 --port 8000
-   ```
-
-6. Open http://127.0.0.1:8000 in your browser.
-
-Alternatively, double-click `run_windows.bat`. The script creates the virtual environment if needed, installs dependencies and starts the local server.
-
-## Usage
-
-- Choose **Phone + Email**, **Phone only**, or **Email only**.
-- For phones, enter international format such as `+442079460123`. If no `+` prefix is supplied, choose a two-letter default region (for example `US`, `GB`, `ID`).
-- For email, enter the address. The app queries only the domain's public DNS and RDAP metadata.
-- Review public search links manually. Search results are not automatically fetched, stored or treated as verified evidence.
-- Use **Print / Save as PDF** to save a report or **Copy summary** to copy a concise text summary.
-
-## API and health check
-
-- `GET /health` returns a basic health response.
-- Interactive API documentation: http://127.0.0.1:8000/docs
-
-## Network and privacy
-
-By default, the app binds to `127.0.0.1`, so it is accessible only from the same computer. Do not expose it directly to the public internet. If remote access is needed, put it behind authenticated HTTPS access, rate limiting and appropriate network controls.
-
-Queries sent externally:
-- DNS queries for the email domain and `_dmarc` subdomain.
-- HTTPS request to `rdap.org` for the domain.
-- Search URLs are opened only when the analyst clicks them.
-
-The app does not persist submitted identifiers in a database. The web server may still emit request metadata in local or hosting logs depending on deployment configuration.
-
-## Troubleshooting
-
-### `py` is not recognized
-Reinstall Python and enable the PATH option, then reopen Command Prompt. Alternatively use `python` instead of `py`.
-
-### DNS lookup returns no records
-This can mean the record is absent, DNS is temporarily unavailable, a resolver blocks the query, or the domain is misconfigured. It does not prove that an email address is fake.
-
-### Carrier is unavailable
-Carrier data is not present for every number and may be stale or absent due to number portability. It does not identify the current subscriber.
-
-### Port 8000 is busy
-Run with another port:
-
-```bat
-python -m uvicorn app.main:app --host 127.0.0.1 --port 8080
-```
-
-## Project layout
-
-```text
-global_osint_scanner/
-├── app/
-│   ├── __init__.py
-│   ├── main.py
-│   ├── templates/
-│   │   └── index.html
-│   └── static/
-│       └── style.css
-├── .env.example
-├── .gitignore
-├── requirements.txt
-├── run_windows.bat
-└── README.md
-```
-
-## Responsible-use note
-
-Use this tool only for identifiers you own, your organization manages, or for which you have a lawful basis and appropriate authorization. Follow applicable privacy and data-protection law, provider terms, retention limits and organizational policies. Do not use results to harass, stalk, dox, discriminate or make consequential decisions without proper verification and due process.
-"# gpt-osint" 
+Use only identifiers you own, your organization manages, or for which you have lawful authority. Follow privacy law and source/provider terms. Minimize retention and protect investigation records.

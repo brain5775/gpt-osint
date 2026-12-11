@@ -1,205 +1,101 @@
-from __future__ import annotations
-
-import re
-from datetime import datetime, timezone
-from typing import Any
-from urllib.parse import quote_plus
-
-import dns.resolver
-import phonenumbers
-import requests
-from fastapi import FastAPI, Form, Request
-from fastapi.responses import HTMLResponse
+import json
+from io import BytesIO
+from urllib.parse import urlparse
+from fastapi import FastAPI, Request, Form, Depends, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
-from phonenumbers import PhoneNumberFormat, PhoneNumberType
+from starlette.middleware.sessions import SessionMiddleware
+from sqlalchemy.orm import Session
+from sqlalchemy import select
+from reportlab.lib.pagesizes import A4
+from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+from reportlab.lib import colors
+from reportlab.lib.styles import getSampleStyleSheet
+from app.db import Base, engine, get_db
+from app.models import User, Case, Scan, Evidence
+from app.security import hash_password, verify_password, session_secret
+from app.intel import scan_phone, scan_email
+Base.metadata.create_all(bind=engine)
+app=FastAPI(title='Global OSINT Scanner',version='3.0.0')
+app.add_middleware(SessionMiddleware,secret_key=session_secret(),same_site='lax',https_only=False)
+app.mount('/static',StaticFiles(directory='app/static'),name='static')
+templates=Jinja2Templates(directory='app/templates'); templates.env.filters['loads']=json.loads
 
-from app.phone_osint import build_phone_osint
-
-APP_NAME = "Global OSINT Scanner"
-REQUEST_TIMEOUT = 8
-USER_AGENT = "GlobalOSINTScanner/2.0 (authorized public-information research)"
-
-app = FastAPI(title=APP_NAME, version="2.0.0")
-app.mount("/static", StaticFiles(directory="app/static"), name="static")
-templates = Jinja2Templates(directory="app/templates")
-
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": USER_AGENT, "Accept": "application/json"})
-
-
-def phone_type_name(number_type: int) -> str:
-    mapping = {
-        PhoneNumberType.MOBILE: "Mobile",
-        PhoneNumberType.FIXED_LINE: "Fixed line",
-        PhoneNumberType.FIXED_LINE_OR_MOBILE: "Fixed line or mobile",
-        PhoneNumberType.TOLL_FREE: "Toll-free",
-        PhoneNumberType.PREMIUM_RATE: "Premium rate",
-        PhoneNumberType.SHARED_COST: "Shared cost",
-        PhoneNumberType.VOIP: "VoIP",
-        PhoneNumberType.PERSONAL_NUMBER: "Personal number",
-        PhoneNumberType.PAGER: "Pager",
-        PhoneNumberType.UAN: "UAN",
-        PhoneNumberType.VOICEMAIL: "Voicemail",
-        PhoneNumberType.UNKNOWN: "Unknown",
-    }
-    return mapping.get(number_type, "Unknown")
-
-
-def scan_phone(raw: str, default_region: str = "ZZ") -> dict[str, Any]:
-    result: dict[str, Any] = {
-        "input": raw, "valid": False, "possible": False,
-        "e164": None, "international": None, "national": None,
-        "country": None, "country_code": None, "number_type": None,
-        "carrier": None, "time_zones": [], "public_searches": [],
-        "notes": [
-            "Carrier labels and number type are numbering-plan metadata, not proof of the current subscriber.",
-            "Number portability, reassignment, VoIP routing and stale databases can make metadata incomplete."
-        ]
-    }
-    try:
-        parsed = phonenumbers.parse(raw.strip(), None if raw.strip().startswith("+") else default_region)
-        result["possible"] = phonenumbers.is_possible_number(parsed)
-        result["valid"] = phonenumbers.is_valid_number(parsed)
-        result["e164"] = phonenumbers.format_number(parsed, PhoneNumberFormat.E164)
-        result["international"] = phonenumbers.format_number(parsed, PhoneNumberFormat.INTERNATIONAL)
-        result["national"] = phonenumbers.format_number(parsed, PhoneNumberFormat.NATIONAL)
-        result["country"] = phonenumbers.region_code_for_number(parsed)
-        result["country_code"] = parsed.country_code
-        result["number_type"] = phone_type_name(phonenumbers.number_type(parsed))
-        from phonenumbers import carrier, timezone as phone_timezone
-        result["carrier"] = carrier.name_for_number(parsed, "en") or "Not available"
-        result["time_zones"] = list(phone_timezone.time_zones_for_number(parsed))
-        # Search links only: the analyst opens results and records evidence manually.
-        result["public_searches"] = build_phone_osint(result["e164"] or raw)
-    except phonenumbers.NumberParseException as exc:
-        result["error"] = f"Could not parse number: {exc}"
-    return result
-
-
-def safe_domain(email: str) -> str | None:
-    if "@" not in email:
-        return None
-    domain = email.rsplit("@", 1)[1].strip().lower().rstrip(".")
-    if not domain or len(domain) > 253 or not re.fullmatch(r"[a-z0-9.-]+", domain):
-        return None
-    if ".." in domain or domain.startswith("-") or domain.endswith("-"):
-        return None
-    return domain
-
-
-def dns_records(domain: str, record_type: str) -> list[str]:
-    try:
-        answers = dns.resolver.resolve(domain, record_type, lifetime=4)
-        return [str(answer).rstrip(".") for answer in answers]
-    except Exception:
-        return []
-
-
-def lookup_rdap(domain: str) -> dict[str, Any]:
-    url = f"https://rdap.org/domain/{quote_plus(domain)}"
-    try:
-        response = SESSION.get(url, timeout=REQUEST_TIMEOUT)
-        if response.status_code == 404:
-            return {"status": "No RDAP record found"}
-        response.raise_for_status()
-        data = response.json()
-        events = []
-        for event in data.get("events", []):
-            action, date = event.get("eventAction"), event.get("eventDate")
-            if action and date:
-                events.append({"action": action, "date": date})
-        return {
-            "status": "Retrieved",
-            "registrar": None,
-            "events": events[:8],
-            "nameservers": [n.get("ldhName") for n in data.get("nameservers", []) if n.get("ldhName")],
-            "handle": data.get("handle"),
-        }
-    except requests.RequestException as exc:
-        return {"status": "RDAP lookup unavailable", "detail": str(exc)}
-    except (ValueError, TypeError, IndexError):
-        return {"status": "RDAP response could not be parsed"}
-
-
-def scan_email(raw: str) -> dict[str, Any]:
-    email = raw.strip()
-    result: dict[str, Any] = {
-        "input": email, "syntax_valid": False, "domain": None,
-        "mx": [], "a": [], "aaaa": [], "txt": [],
-        "spf": [], "dmarc": [], "rdap": None, "public_searches": [],
-        "notes": [
-            "This scanner does not attempt mailbox login, SMTP recipient probing or password resets.",
-            "DNS records do not establish that a mailbox exists or that a person controls it.",
-            "No breach database is queried unless you separately configure an authorized provider integration."
-        ]
-    }
-    if len(email) > 254 or not re.fullmatch(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", email):
-        result["error"] = "Email syntax does not match the scanner's accepted format."
-        return result
-    result["syntax_valid"] = True
-    domain = safe_domain(email)
-    result["domain"] = domain
-    if not domain:
-        result["error"] = "Domain could not be parsed safely."
-        return result
-
-    result["mx"] = dns_records(domain, "MX")
-    result["a"] = dns_records(domain, "A")
-    result["aaaa"] = dns_records(domain, "AAAA")
-    txt = dns_records(domain, "TXT")
-    result["txt"] = txt[:20]
-    result["spf"] = [record for record in txt if record.lower().startswith("v=spf1")]
-    result["dmarc"] = dns_records("_dmarc." + domain, "TXT")
-    result["rdap"] = lookup_rdap(domain)
-    result["public_searches"] = [
-        {"label": "Search exact email", "url": "https://www.google.com/search?q=" + quote_plus('"' + email + '"'), "category": "Exact public mention"},
-        {"label": "Search domain", "url": "https://www.google.com/search?q=" + quote_plus(domain), "category": "Domain footprint"},
-        {"label": "Bing exact email", "url": "https://www.bing.com/search?q=" + quote_plus('"' + email + '"'), "category": "Independent search engine"},
-    ]
-    result["mail_domain_configured"] = bool(result["mx"])
-    return result
-
-
-@app.get("/", response_class=HTMLResponse)
-async def home(request: Request):
-    return templates.TemplateResponse(
-        request=request,
-        name="index.html",
-        context={"request": request, "report": None, "error": None,
-                 "phone_input": "", "email_input": ""}
-    )
-
-
-@app.post("/scan", response_class=HTMLResponse)
-async def scan(request: Request, target_type: str = Form(...),
-               phone: str = Form(""), email: str = Form(""),
-               region: str = Form("ZZ")):
-    report = {
-        "generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "target_type": target_type, "phone": None, "email": None,
-    }
-    error = None
-    if target_type in ("phone", "both"):
-        if not phone.strip():
-            error = "Enter a phone number for the selected scan type."
-        else:
-            report["phone"] = scan_phone(phone, region.upper() if region else "ZZ")
-    if target_type in ("email", "both"):
-        if not email.strip():
-            error = "Enter an email address for the selected scan type."
-        else:
-            report["email"] = scan_email(email)
-    if error:
-        report = None
-    return templates.TemplateResponse(
-        request=request,
-        name="index.html",
-        context={"request": request, "report": report, "error": error,
-                 "phone_input": phone, "email_input": email}
-    )
-
-
-@app.get("/health")
-async def health():
-    return {"status": "ok", "app": APP_NAME, "version": "2.0.0"}
+def user_for(request,db):
+    uid=request.session.get('user_id'); return db.get(User,int(uid)) if uid else None
+def need_user(request,db):
+    u=user_for(request,db)
+    if not u: raise HTTPException(401,'Please sign in.')
+    return u
+def get_case(db,cid,uid):
+    c=db.scalar(select(Case).where(Case.id==cid,Case.owner_id==uid))
+    if not c: raise HTTPException(404,'Case not found.')
+    return c
+@app.get('/health')
+def health(): return {'status':'ok','version':'3.0.0'}
+@app.get('/',response_class=HTMLResponse)
+def home(request:Request,db:Session=Depends(get_db)):
+    u=user_for(request,db)
+    if not u: return RedirectResponse('/login',303)
+    cases=db.scalars(select(Case).where(Case.owner_id==u.id).order_by(Case.id.desc())).all()
+    return templates.TemplateResponse(request=request,name='dashboard.html',context={'request':request,'user':u,'cases':cases})
+@app.get('/register',response_class=HTMLResponse)
+def register_page(request:Request): return templates.TemplateResponse(request=request,name='auth.html',context={'request':request,'mode':'register','error':None})
+@app.post('/register')
+def register(request:Request,username:str=Form(...),password:str=Form(...),db:Session=Depends(get_db)):
+    username=username.strip()
+    if len(username)<3 or len(password)<12: return templates.TemplateResponse(request=request,name='auth.html',context={'request':request,'mode':'register','error':'Username must be at least 3 characters; password must be at least 12.'},status_code=400)
+    if db.scalar(select(User).where(User.username==username)): return templates.TemplateResponse(request=request,name='auth.html',context={'request':request,'mode':'register','error':'Username already exists.'},status_code=400)
+    u=User(username=username,password_hash=hash_password(password)); db.add(u); db.commit(); db.refresh(u); request.session['user_id']=u.id
+    return RedirectResponse('/',303)
+@app.get('/login',response_class=HTMLResponse)
+def login_page(request:Request): return templates.TemplateResponse(request=request,name='auth.html',context={'request':request,'mode':'login','error':None})
+@app.post('/login')
+def login(request:Request,username:str=Form(...),password:str=Form(...),db:Session=Depends(get_db)):
+    u=db.scalar(select(User).where(User.username==username.strip()))
+    if not u or not verify_password(password,u.password_hash): return templates.TemplateResponse(request=request,name='auth.html',context={'request':request,'mode':'login','error':'Invalid username or password.'},status_code=401)
+    request.session.clear(); request.session['user_id']=u.id; return RedirectResponse('/',303)
+@app.post('/logout')
+def logout(request:Request): request.session.clear(); return RedirectResponse('/login',303)
+@app.post('/cases')
+def create_case(request:Request,title:str=Form(...),reference:str=Form(''),purpose:str=Form(''),db:Session=Depends(get_db)):
+    u=need_user(request,db); title=title.strip()
+    if title: db.add(Case(owner_id=u.id,title=title[:180],reference=reference[:100],purpose=purpose[:4000])); db.commit()
+    return RedirectResponse('/',303)
+@app.get('/cases/{cid}',response_class=HTMLResponse)
+def case_page(cid:int,request:Request,db:Session=Depends(get_db)):
+    u=need_user(request,db); c=get_case(db,cid,u.id)
+    scans=db.scalars(select(Scan).where(Scan.case_id==cid).order_by(Scan.id.desc())).all(); ev=db.scalars(select(Evidence).where(Evidence.case_id==cid).order_by(Evidence.id.desc())).all()
+    return templates.TemplateResponse(request=request,name='case.html',context={'request':request,'user':u,'case':c,'scans':scans,'evidence':ev})
+@app.post('/cases/{cid}/scan')
+def run_scan(cid:int,request:Request,target_type:str=Form(...),phone:str=Form(''),email:str=Form(''),region:str=Form('ZZ'),db:Session=Depends(get_db)):
+    u=need_user(request,db); c=get_case(db,cid,u.id); items=[]
+    if target_type in ('phone','both') and phone.strip(): items.append(('phone',phone.strip(),scan_phone(phone,region.upper() or 'ZZ')))
+    if target_type in ('email','both') and email.strip(): items.append(('email',email.strip(),scan_email(email)))
+    for kind,value,data in items: db.add(Scan(case_id=c.id,target_type=kind,target_value=value,result_json=json.dumps(data,ensure_ascii=False)))
+    db.commit(); return RedirectResponse(f'/cases/{cid}',303)
+@app.post('/cases/{cid}/evidence')
+def add_evidence(cid:int,request:Request,title:str=Form(...),url:str=Form(''),note:str=Form(''),source_type:str=Form('Public web'),confidence:str=Form('Unassessed'),db:Session=Depends(get_db)):
+    u=need_user(request,db); c=get_case(db,cid,u.id); url=url.strip()
+    if url and urlparse(url).scheme not in ('http','https'): raise HTTPException(400,'Evidence URL must use http or https.')
+    if title.strip(): db.add(Evidence(case_id=c.id,title=title[:180],url=url[:1000],note=note[:5000],source_type=source_type[:40],confidence=confidence[:30])); db.commit()
+    return RedirectResponse(f'/cases/{cid}',303)
+@app.post('/cases/{cid}/status')
+def status(cid:int,request:Request,status:str=Form(...),db:Session=Depends(get_db)):
+    u=need_user(request,db); c=get_case(db,cid,u.id)
+    if status in ('Open','In progress','Closed'): c.status=status; db.commit()
+    return RedirectResponse(f'/cases/{cid}',303)
+@app.get('/cases/{cid}/report.pdf')
+def report(cid:int,request:Request,db:Session=Depends(get_db)):
+    u=need_user(request,db); c=get_case(db,cid,u.id); scans=db.scalars(select(Scan).where(Scan.case_id==cid)).all(); ev=db.scalars(select(Evidence).where(Evidence.case_id==cid)).all()
+    buf=BytesIO(); doc=SimpleDocTemplate(buf,pagesize=A4,rightMargin=38,leftMargin=38,topMargin=38,bottomMargin=38); st=getSampleStyleSheet()
+    story=[Paragraph('OSINT Investigation Report',st['Title']),Spacer(1,12),Paragraph(f'<b>Case:</b> {c.title}',st['BodyText']),Paragraph(f'<b>Reference:</b> {c.reference or "—"} | <b>Status:</b> {c.status}',st['BodyText']),Paragraph(f'<b>Purpose:</b> {c.purpose or "—"}',st['BodyText']),Spacer(1,14),Paragraph('Scan records',st['Heading2'])]
+    for s in scans:
+        d=json.loads(s.result_json); story.append(Paragraph(f'<b>{s.target_type.upper()}:</b> {s.target_value}',st['Heading3']))
+        summary=(f"Valid: {d.get('valid')} | Region: {d.get('country')} | Type: {d.get('number_type')} | Carrier metadata: {d.get('carrier')}" if s.target_type=='phone' else f"Syntax valid: {d.get('syntax_valid')} | Domain: {d.get('domain')} | MX: {', '.join(d.get('mx',[])) or 'None'}")
+        story.extend([Paragraph(summary,st['BodyText']),Paragraph('Metadata and search leads do not verify identity or wrongdoing.',st['Italic']),Spacer(1,7)])
+    story.append(Paragraph('Evidence register',st['Heading2'])); rows=[['Title','Source','Confidence','URL / note']]
+    for e in ev: rows.append([e.title[:55],e.source_type,e.confidence,(e.url or e.note or '—')[:140]])
+    t=Table(rows,colWidths=[105,70,70,245],repeatRows=1); t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#dce8ee')),('GRID',(0,0),(-1,-1),.4,colors.grey),('VALIGN',(0,0),(-1,-1),'TOP'),('FONTSIZE',(0,0),(-1,-1),7)])); story.extend([t,Spacer(1,12),Paragraph('Use only where legally authorized. Verify evidence independently.',st['Italic'])]); doc.build(story)
+    return Response(buf.getvalue(),media_type='application/pdf',headers={'Content-Disposition':f'attachment; filename="case-{cid}-report.pdf"'})

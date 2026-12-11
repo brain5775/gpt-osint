@@ -91,3 +91,35 @@ flowchart TD
 </tr>
 </table>
 	
+Investigator accounts
+
+- Registration and login
+- Password hashing
+- User-specific case access
+
+Case management
+
+- Create investigation cases
+- Reference IDs and investigation purpose
+- Open, In Progress and Closed status
+
+Intelligence collection
+
+- Phone number intelligence
+- Email and domain intelligence
+- Public search references
+- Scam/spam research starting points
+- Business and public social references
+
+Evidence management
+
+- Evidence URL
+- Analyst notes
+- Source classification
+- Analyst-assigned confidence
+
+Investigation reporting
+
+- PDF case reports
+- Scan records
+- Evidence register
